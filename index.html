@@ -4,58 +4,118 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>רשימת קניות</title>
-  <meta name="theme-color" content="#2f7d5b">
+  <meta name="theme-color" content="#3e4520" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#272b15" media="(prefers-color-scheme: dark)">
   <link rel="manifest" href="manifest.json">
   <link rel="icon" href="icon-192.png">
+  <link rel="preload" href="fonts/rubik-hebrew.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <!-- אייקונים (משורטטים, קו אחיד) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+      <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></symbol>
+      <symbol id="i-tag" viewBox="0 0 24 24"><path d="M20.6 13.4l-7.2 7.2a1.9 1.9 0 0 1-2.7 0L3 13V3h10l7.6 7.6a1.9 1.9 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.4"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+      <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+      <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/></symbol>
+      <symbol id="i-basket" viewBox="0 0 24 24"><path d="M3 9h18l-2 11H5L3 9z"/><path d="M8 9l4-6 4 6"/></symbol>
+    </defs>
+  </svg>
+
   <!-- מסך הזנת מפתח (מופיע פעם אחת בכל טלפון) -->
-  <section id="keyScreen" class="screen" hidden>
+  <section id="keyScreen" class="key-screen" hidden>
+    <img class="key-logo" src="icon-192.png" alt="" width="72" height="72">
     <h1>רשימת קניות</h1>
-    <p>הזינו את המפתח הסודי כדי להתחבר לרשימה.</p>
-    <form id="keyForm">
-      <input id="keyInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="מפתח סודי" dir="ltr" required>
-      <button type="submit">כניסה</button>
+    <p>כדי להתחבר לרשימה המשותפת, הקלידו את המפתח הסודי.</p>
+    <form id="keyForm" class="key-form">
+      <label class="visually-hidden" for="keyInput">מפתח סודי</label>
+      <input id="keyInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="המפתח הסודי" dir="ltr" required>
+      <button type="submit" class="btn-primary">כניסה</button>
     </form>
-    <p id="keyError" class="error" hidden></p>
+    <p id="keyError" class="error" role="alert" hidden></p>
   </section>
 
   <!-- המסך הראשי -->
   <main id="mainScreen" hidden>
-    <header class="topbar">
-      <h1>רשימת קניות</h1>
-      <button id="catsBtn" class="icon-btn" aria-label="ניהול קטגוריות" title="ניהול קטגוריות">
-        <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path fill="currentColor" d="M4 6h16v2H4zm0 5h16v2H4zm0 5h10v2H4z"/></svg>
-      </button>
+    <header class="shell">
+      <div class="shell-inner">
+        <button id="listBtn" class="list-btn" type="button" aria-haspopup="dialog">
+          <span class="list-btn-name"><span id="listName">רשימת קניות</span><svg class="ico" aria-hidden="true"><use href="#i-chevron-down"/></svg></span>
+        </button>
+        <button id="catsBtn" class="shell-btn" type="button" aria-haspopup="dialog">
+          <svg class="ico" aria-hidden="true"><use href="#i-tag"/></svg>
+          <span>קטגוריות</span>
+        </button>
+      </div>
     </header>
 
-    <form id="addForm" class="add-form">
-      <input id="itemInput" type="text" placeholder="מה צריך לקנות?" autocomplete="off" enterkeyhint="done" required>
-      <div class="add-row">
-        <select id="catSelect" aria-label="קטגוריה"></select>
-        <button type="submit">הוספה</button>
-      </div>
-    </form>
+    <div class="page">
+      <form id="addForm" class="add-card">
+        <label class="visually-hidden" for="itemInput">פריט חדש</label>
+        <input id="itemInput" type="text" placeholder="מה צריך לקנות?" autocomplete="off" enterkeyhint="done" required>
+        <div class="add-row">
+          <label id="catPick" class="cat-pick">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="visually-hidden">קטגוריה</span>
+            <select id="catSelect"></select>
+            <svg class="ico" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+          </label>
+          <button type="submit" class="btn-primary add-btn">
+            <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
+            <span>הוספה</span>
+          </button>
+        </div>
+      </form>
 
-    <div id="list"></div>
+      <p class="hint" id="tapHint" hidden>נגיעה בפריט מסמנת שנקנה</p>
 
-    <details id="boughtBox" class="bought">
-      <summary>נקנו <span id="boughtCount"></span></summary>
-      <ul id="boughtList"></ul>
-    </details>
+      <div id="list"></div>
+
+      <details id="boughtBox" class="bought">
+        <summary>
+          <svg class="ico" aria-hidden="true"><use href="#i-basket"/></svg>
+          <span>נקנו</span>
+          <span id="boughtCount" class="count"></span>
+          <svg class="ico chev" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+        </summary>
+        <p class="bought-hint">נגיעה בפריט מחזירה אותו לרשימה</p>
+        <ul id="boughtList"></ul>
+      </details>
+    </div>
   </main>
 
-  <!-- ניהול קטגוריות -->
-  <dialog id="catsDialog">
-    <div class="dialog-head">
-      <h2>קטגוריות</h2>
-      <button id="catsClose" class="icon-btn" aria-label="סגירה">✕</button>
+  <!-- בחירה וניהול של רשימות -->
+  <dialog id="listsDialog" class="sheet" aria-labelledby="listsTitle">
+    <div class="sheet-head">
+      <h2 id="listsTitle">הרשימות שלנו</h2>
+      <button id="listsClose" class="icon-btn" type="button" aria-label="סגירה"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
-    <ul id="catsList"></ul>
-    <form id="catAddForm" class="cat-add">
-      <input id="catInput" type="text" placeholder="קטגוריה חדשה" autocomplete="off" required>
-      <button type="submit">הוספה</button>
+    <ul id="listsList" class="sheet-list"></ul>
+    <form id="listAddForm" class="sheet-add">
+      <label class="visually-hidden" for="listInput">רשימה חדשה</label>
+      <input id="listInput" type="text" placeholder="שם לרשימה חדשה" autocomplete="off" required>
+      <button type="submit" class="btn-primary">הוספה</button>
+    </form>
+  </dialog>
+
+  <!-- ניהול קטגוריות -->
+  <dialog id="catsDialog" class="sheet" aria-labelledby="catsTitle">
+    <div class="sheet-head">
+      <h2 id="catsTitle">קטגוריות</h2>
+      <button id="catsClose" class="icon-btn" type="button" aria-label="סגירה"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <p class="sheet-note">החצים משנים את סדר הקטגוריות ברשימה.</p>
+    <ul id="catsList" class="sheet-list"></ul>
+    <form id="catAddForm" class="sheet-add">
+      <label class="visually-hidden" for="catInput">קטגוריה חדשה</label>
+      <input id="catInput" type="text" placeholder="שם לקטגוריה חדשה" autocomplete="off" required>
+      <button type="submit" class="btn-primary">הוספה</button>
     </form>
   </dialog>
 

@@ -10,6 +10,7 @@ const DEFAULT_CATEGORY = 'כללי';
 const POLL_MS = 5000;
 const KEY_STORAGE = 'shopping-key';
 const LAST_CAT_STORAGE = 'shopping-last-cat';
+const LIST_STORAGE = 'shopping-list';      // הרשימה שפתוחה בטלפון הזה
 
 const $ = (id) => document.getElementById(id);
 const norm = (s) => String(s).trim().replace(/\s+/g, ' ').toLowerCase();
@@ -21,7 +22,7 @@ const store = {
   del(k) { try { localStorage.removeItem(k); } catch (e) {} },
 };
 
-let state = { items: [], categories: [DEFAULT_CATEGORY], memory: {} };
+let state = { items: [], categories: [DEFAULT_CATEGORY], memory: {}, lists: [] };
 let key = store.get(KEY_STORAGE);
 let pendingWrites = 0;   // כמה שמירות עדיין בדרך לשרת
 let writeCounter = 0;    // עולה בכל שמירה, כדי לזהות רענון שהתיישן
@@ -76,6 +77,7 @@ function write(payload, localChange) {
 function apply(data) {
   state = data;
   if (!state.categories.includes(DEFAULT_CATEGORY)) state.categories.push(DEFAULT_CATEGORY);
+  if (!state.lists) state.lists = [];
   render();
 }
 
@@ -89,15 +91,60 @@ function handleError(e, wasSaving) {
   toast(wasSaving ? 'השמירה נכשלה — בדקו חיבור לאינטרנט' : 'אין חיבור לשרת');
 }
 
+/* ---------- רשימות ---------- */
+const newId = () => (crypto.randomUUID && crypto.randomUUID()) || String(Date.now()) + Math.random();
+
+/** הרשימה שפתוחה עכשיו בטלפון הזה (אם נמחקה — הראשונה) */
+function currentListId() {
+  const saved = store.get(LIST_STORAGE);
+  if (state.lists.some((l) => l.id === saved)) return saved;
+  return state.lists.length ? state.lists[0].id : saved;
+}
+
+function selectList(id) {
+  store.set(LIST_STORAGE, id);
+  $('listsDialog').close();
+  render();
+  window.scrollTo(0, 0);
+}
+
+function addList(rawName) {
+  const name = String(rawName).trim().replace(/\s+/g, ' ');
+  if (!name) return;
+  const id = newId();
+  store.set(LIST_STORAGE, id);
+  write({ action: 'addList', id, name }, () => { state.lists.push({ id, name }); });
+  $('listsDialog').close();
+}
+
+function renameList(id) {
+  const list = state.lists.find((l) => l.id === id);
+  if (!list) return;
+  const name = (prompt('שם חדש לרשימה:', list.name) || '').trim().replace(/\s+/g, ' ');
+  if (!name || name === list.name) return;
+  write({ action: 'renameList', id, name }, () => { list.name = name; });
+}
+
+function deleteList(id) {
+  const list = state.lists.find((l) => l.id === id);
+  if (!list || state.lists.length <= 1) return;
+  if (!confirm(`למחוק את הרשימה "${list.name}" וכל הפריטים שבה?\nאי אפשר לבטל את זה.`)) return;
+  write({ action: 'deleteList', id }, () => {
+    state.lists = state.lists.filter((l) => l.id !== id);
+    state.items = state.items.filter((i) => i.list !== id);
+  });
+}
+
 /* ---------- פעולות ---------- */
 function addItem(rawName, category) {
   const name = String(rawName).trim().replace(/\s+/g, ' ');
   if (!name) return;
-  const id = (crypto.randomUUID && crypto.randomUUID()) || String(Date.now()) + Math.random();
-  write({ action: 'add', id, name, category }, () => {
-    const existing = state.items.find((i) => norm(i.name) === norm(name));
+  const id = newId();
+  const list = currentListId();
+  write({ action: 'add', id, name, category, list }, () => {
+    const existing = state.items.find((i) => i.list === list && norm(i.name) === norm(name));
     if (existing) Object.assign(existing, { category, status: 'active', updated: Date.now() });
-    else state.items.push({ id, name, category, status: 'active', updated: Date.now() });
+    else state.items.push({ id, name, category, status: 'active', updated: Date.now(), list });
     state.memory[norm(name)] = category;
   });
 }
@@ -164,27 +211,104 @@ function el(tag, props = {}, ...children) {
   return node;
 }
 
+/** אייקון מתוך הסט שבראש index.html */
+function icon(id) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'ico');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', '#' + id);
+  svg.append(use);
+  return svg;
+}
+
+function iconButton(iconId, label, onClick, extraClass = '') {
+  const b = el('button', { className: 'icon-btn ' + extraClass, type: 'button' }, icon(iconId));
+  b.setAttribute('aria-label', label);
+  b.title = label;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+/* ---------- צבע לכל קטגוריה (כמו מכסה של צנצנת) ---------- */
+const CATEGORY_COLORS = {
+  'פירות וירקות': '#5f9a2e',
+  'מוצרי חלב': '#3a6fc8',
+  'לחם ומאפים': '#c98a12',
+  'בשר ודגים': '#d2513a',
+  'מזון יבש': '#8e4ea0',
+  'ניקיון וטואלטיקה': '#1f8f8a',
+  [DEFAULT_CATEGORY]: '#6b7a8c',
+};
+const SPARE_COLORS = ['#c9507a', '#2f8f5b', '#4a5fc0', '#b0702a', '#167f9c', '#9a5a3c', '#7a6ab8'];
+
+function catColor(name) {
+  if (CATEGORY_COLORS[name]) return CATEGORY_COLORS[name];
+  let h = 0;
+  for (const ch of String(name)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return SPARE_COLORS[h % SPARE_COLORS.length];
+}
+
 function categorySelect(selected, className) {
   const sel = el('select', { className });
   orderedCategories().forEach((c) => sel.append(el('option', { value: c, textContent: c, selected: c === selected })));
   return sel;
 }
 
+/** צובע את בורר הקטגוריה שבטופס ההוספה לפי הקטגוריה שנבחרה */
+function paintCatPick() {
+  $('catPick').style.setProperty('--c', catColor($('catSelect').value));
+}
+
+/** שורת פריט: עיגול סימון, שם, ותגית קטגוריה */
+function itemButton(it) {
+  return el('button', { className: 'item-name', type: 'button' },
+    el('span', { className: 'tick' }, icon('i-check')),
+    el('span', { className: 'item-text', textContent: it.name }));
+}
+
 function render() {
   const cats = orderedCategories();
+  const listId = currentListId();
+  // (אם השרת עוד לא מכיר רשימות — מציגים הכול, כמו פעם)
+  const inList = state.lists.length ? state.items.filter((i) => i.list === listId) : state.items;
+
+  // שם הרשימה בכותרת
+  const cur = state.lists.find((l) => l.id === listId);
+  $('listName').textContent = cur ? cur.name : 'רשימת קניות';
+  document.title = cur ? cur.name : 'רשימת קניות';
+
+  // בחירה וניהול של רשימות
+  $('listsList').replaceChildren(...state.lists.map((l) => {
+    const count = state.items.filter((i) => i.list === l.id && i.status !== 'bought').length;
+    const pick = el('button', { className: 'list-pick' + (l.id === listId ? ' current' : ''), type: 'button' },
+      el('span', { className: 'mark' }, icon('i-check')),
+      el('span', { textContent: l.name }),
+      el('span', { className: 'n', textContent: count === 0 ? 'ריקה' : count === 1 ? 'פריט אחד' : `${count} פריטים` }));
+    if (l.id === listId) pick.setAttribute('aria-current', 'true');
+    pick.addEventListener('click', () => selectList(l.id));
+    const edit = iconButton('i-pencil', `שינוי השם של ${l.name}`, () => renameList(l.id));
+    const del = iconButton('i-trash', `מחיקת הרשימה ${l.name}`, () => deleteList(l.id), 'danger');
+    del.disabled = state.lists.length <= 1;
+    return el('li', {}, pick, edit, del);
+  }));
 
   // תפריט הקטגוריות בטופס ההוספה (שומר את הבחירה הנוכחית)
   const catSelect = $('catSelect');
   const current = catSelect.value || store.get(LAST_CAT_STORAGE) || DEFAULT_CATEGORY;
   catSelect.replaceChildren(...cats.map((c) => el('option', { value: c, textContent: c })));
   catSelect.value = cats.includes(current) ? current : DEFAULT_CATEGORY;
+  paintCatPick();
 
-  // הרשימה, מקובצת לפי קטגוריה
-  const active = state.items.filter((i) => i.status !== 'bought');
+  // הרשימה: מדף לכל קטגוריה
+  const active = inList.filter((i) => i.status !== 'bought');
   const list = $('list');
   list.replaceChildren();
+  $('tapHint').hidden = active.length === 0;
   if (active.length === 0) {
-    list.append(el('p', { className: 'empty', textContent: 'הרשימה ריקה' }));
+    list.append(el('p', { className: 'empty' },
+      el('strong', { textContent: 'הרשימה ריקה' }),
+      'מה צריך? הקלידו למעלה ולחצו "הוספה".'));
   }
   const known = new Set(cats);
   cats.forEach((cat) => {
@@ -195,50 +319,56 @@ function render() {
     const ul = el('ul');
     inCat.forEach((it) => {
       const li = el('li', { className: 'item' });
-      const nameBtn = el('button', { className: 'item-name', textContent: it.name, type: 'button' });
+      const nameBtn = itemButton(it);
       nameBtn.addEventListener('click', () => {
-        li.classList.add('leaving');
-        setTimeout(() => setStatus(it.id, 'bought'), 150);
+        if (li.classList.contains('ticked')) return;
+        // מסמנים במקום, ורק אז השורה מחליקה החוצה
+        li.classList.add('ticked');
+        setTimeout(() => li.classList.add('leaving'), 380);
+        setTimeout(() => setStatus(it.id, 'bought'), 700);
       });
       const sel = categorySelect(known.has(it.category) ? it.category : DEFAULT_CATEGORY, 'item-cat');
-      sel.setAttribute('aria-label', `קטגוריה של ${it.name}`);
+      sel.setAttribute('aria-label', `הקטגוריה של ${it.name}`);
       sel.addEventListener('change', () => changeCategory(it.id, sel.value));
-      li.append(nameBtn, sel);
+      li.append(el('div', { className: 'item-row' }, nameBtn, el('span', { className: 'item-cat-wrap' }, sel, icon('i-chevron-down'))));
       ul.append(li);
     });
-    list.append(el('section', { className: 'group' }, el('h2', { textContent: cat }), ul));
+    const section = el('section', { className: 'shelf' },
+      el('h2', { className: 'shelf-label' },
+        el('span', { className: 'dot' }),
+        cat),
+      ul);
+    section.style.setProperty('--c', catColor(cat));
+    list.append(section);
   });
 
-  // נקנו (החדשים למעלה)
-  const bought = state.items.filter((i) => i.status === 'bought').sort((a, b) => b.updated - a.updated);
+  // נקנו (החדשים למעלה; בלי צבע — צבע שייך רק למה שעוד צריך)
+  const bought = inList.filter((i) => i.status === 'bought').sort((a, b) => b.updated - a.updated);
   $('boughtCount').textContent = bought.length ? `(${bought.length})` : '';
   $('boughtBox').hidden = bought.length === 0;
   $('boughtList').replaceChildren(...bought.map((it) => {
-    const back = el('button', { className: 'item-name', textContent: it.name, type: 'button', title: 'החזרה לרשימה' });
+    const back = itemButton(it);
+    back.title = 'החזרה לרשימה';
+    back.setAttribute('aria-label', `${it.name}: החזרה לרשימה`);
     back.addEventListener('click', () => setStatus(it.id, 'active'));
-    const del = el('button', { className: 'icon-btn del-btn', textContent: '✕', type: 'button', title: 'מחיקה' });
-    del.setAttribute('aria-label', `מחיקת ${it.name}`);
-    del.addEventListener('click', () => deleteItem(it.id));
+    const del = iconButton('i-trash', `מחיקת ${it.name}`, () => deleteItem(it.id), 'danger');
     return el('li', {}, back, del);
   }));
 
   // ניהול קטגוריות
   $('catsList').replaceChildren(...cats.map((c, idx) => {
-    const li = el('li', {}, el('span', { className: 'cat-name', textContent: c }));
-    const up = el('button', { className: 'icon-btn move-btn', textContent: '▲', type: 'button', disabled: idx === 0 });
-    up.setAttribute('aria-label', `הזזת ${c} למעלה`);
-    up.addEventListener('click', () => moveCategory(c, -1));
-    const down = el('button', { className: 'icon-btn move-btn', textContent: '▼', type: 'button', disabled: idx === cats.length - 1 });
-    down.setAttribute('aria-label', `הזזת ${c} למטה`);
-    down.addEventListener('click', () => moveCategory(c, 1));
+    const name = el('span', { className: 'cat-row-name' }, el('span', { className: 'dot' }), c);
+    name.style.setProperty('--c', catColor(c));
+    const li = el('li', { className: 'cat-row' }, name);
+    const up = iconButton('i-chevron-up', `הזזת ${c} למעלה`, () => moveCategory(c, -1));
+    up.disabled = idx === 0;
+    const down = iconButton('i-chevron-down', `הזזת ${c} למטה`, () => moveCategory(c, 1));
+    down.disabled = idx === cats.length - 1;
     li.append(up, down);
     if (c === DEFAULT_CATEGORY) {
       li.append(el('span', { className: 'fixed', textContent: 'קבועה' }));
     } else {
-      const del = el('button', { className: 'icon-btn del-btn', textContent: '✕', type: 'button' });
-      del.setAttribute('aria-label', `מחיקת הקטגוריה ${c}`);
-      del.addEventListener('click', () => deleteCategory(c));
-      li.append(del);
+      li.append(iconButton('i-trash', `מחיקת הקטגוריה ${c}`, () => deleteCategory(c), 'danger'));
     }
     return li;
   }));
@@ -280,10 +410,10 @@ $('keyForm').addEventListener('submit', (e) => {
 // זיכרון קטגוריה: בזמן ההקלדה, אם הפריט כבר הופיע בעבר — הקטגוריה שלו נבחרת לבד
 $('itemInput').addEventListener('input', (e) => {
   const remembered = state.memory[norm(e.target.value)];
-  if (remembered && state.categories.includes(remembered)) $('catSelect').value = remembered;
+  if (remembered && state.categories.includes(remembered)) { $('catSelect').value = remembered; paintCatPick(); }
 });
 
-$('catSelect').addEventListener('change', (e) => store.set(LAST_CAT_STORAGE, e.target.value));
+$('catSelect').addEventListener('change', (e) => { store.set(LAST_CAT_STORAGE, e.target.value); paintCatPick(); });
 
 $('addForm').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -291,6 +421,14 @@ $('addForm').addEventListener('submit', (e) => {
   addItem(input.value, $('catSelect').value);
   input.value = '';
   input.focus();
+});
+
+$('listBtn').addEventListener('click', () => $('listsDialog').showModal());
+$('listsClose').addEventListener('click', () => $('listsDialog').close());
+$('listAddForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  addList($('listInput').value);
+  $('listInput').value = '';
 });
 
 $('catsBtn').addEventListener('click', () => $('catsDialog').showModal());
