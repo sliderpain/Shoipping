@@ -139,10 +139,22 @@ function deleteCategory(name) {
   });
 }
 
+/** מזיז קטגוריה מקום אחד למעלה (-1) או למטה (+1) */
+function moveCategory(name, dir) {
+  const cats = orderedCategories();
+  const i = cats.indexOf(name);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= cats.length) return;
+  [cats[i], cats[j]] = [cats[j], cats[i]];
+  write({ action: 'reorderCategories', names: cats }, () => { state.categories = cats; });
+}
+
 /* ---------- תצוגה ---------- */
-/** סדר הקטגוריות לתצוגה: "כללי" תמיד בסוף */
+/** סדר הקטגוריות לתצוגה, כפי שנקבע במסך הקטגוריות */
 function orderedCategories() {
-  return state.categories.filter((c) => c !== DEFAULT_CATEGORY).concat(DEFAULT_CATEGORY);
+  const cats = state.categories.slice();
+  if (!cats.includes(DEFAULT_CATEGORY)) cats.push(DEFAULT_CATEGORY);
+  return cats;
 }
 
 function el(tag, props = {}, ...children) {
@@ -211,8 +223,15 @@ function render() {
   }));
 
   // ניהול קטגוריות
-  $('catsList').replaceChildren(...cats.map((c) => {
-    const li = el('li', {}, el('span', { textContent: c }));
+  $('catsList').replaceChildren(...cats.map((c, idx) => {
+    const li = el('li', {}, el('span', { className: 'cat-name', textContent: c }));
+    const up = el('button', { className: 'icon-btn move-btn', textContent: '▲', type: 'button', disabled: idx === 0 });
+    up.setAttribute('aria-label', `הזזת ${c} למעלה`);
+    up.addEventListener('click', () => moveCategory(c, -1));
+    const down = el('button', { className: 'icon-btn move-btn', textContent: '▼', type: 'button', disabled: idx === cats.length - 1 });
+    down.setAttribute('aria-label', `הזזת ${c} למטה`);
+    down.addEventListener('click', () => moveCategory(c, 1));
+    li.append(up, down);
     if (c === DEFAULT_CATEGORY) {
       li.append(el('span', { className: 'fixed', textContent: 'קבועה' }));
     } else {
