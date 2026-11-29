@@ -168,7 +168,10 @@ dialog::backdrop { background: rgba(0,0,0,.45); }
   min-height: 48px; padding-inline-start: 4px;
   border-bottom: 1px solid var(--line);
 }
-#catsList .fixed { color: var(--muted); font-size: 13px; padding-inline-end: 12px; }
+#catsList .cat-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+#catsList .fixed { width: 44px; text-align: center; color: var(--muted); font-size: 12px; }
+.move-btn { color: var(--accent); font-size: 14px; }
+.move-btn:disabled { opacity: .25; cursor: default; }
 .cat-add { display: flex; gap: 8px; margin-top: 14px; }
 
 /* ---- הודעה קופצת ---- */
