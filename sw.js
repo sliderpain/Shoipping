@@ -1,6 +1,6 @@
 // שומר עותק של קבצי האפליקציה כדי שתיפתח מהר.
 // תמיד מנסה קודם את הגרסה העדכנית מהרשת, כך שעדכונים מגיעים לבד.
-const CACHE = 'shopping-v2';
+const CACHE = 'shopping-v3';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.json', 'icon-192.png', 'icon-512.png', 'fonts/rubik-hebrew.woff2', 'fonts/rubik-latin.woff2'];
 
 self.addEventListener('install', (e) => {

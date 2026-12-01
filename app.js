@@ -136,15 +136,15 @@ function deleteList(id) {
 }
 
 /* ---------- פעולות ---------- */
-function addItem(rawName, category) {
+function addItem(rawName, category, qty, unit) {
   const name = String(rawName).trim().replace(/\s+/g, ' ');
   if (!name) return;
   const id = newId();
   const list = currentListId();
-  write({ action: 'add', id, name, category, list }, () => {
+  write({ action: 'add', id, name, category, list, qty, unit }, () => {
     const existing = state.items.find((i) => i.list === list && norm(i.name) === norm(name));
-    if (existing) Object.assign(existing, { category, status: 'active', updated: Date.now() });
-    else state.items.push({ id, name, category, status: 'active', updated: Date.now(), list });
+    if (existing) Object.assign(existing, { category, qty, unit, status: 'active', updated: Date.now() });
+    else state.items.push({ id, name, category, qty, unit, status: 'active', updated: Date.now(), list });
     state.memory[norm(name)] = category;
   });
 }
@@ -160,6 +160,13 @@ function changeCategory(id, category) {
   write({ action: 'changeCategory', id, category }, () => {
     const it = state.items.find((i) => i.id === id);
     if (it) { it.category = category; state.memory[norm(it.name)] = category; }
+  });
+}
+
+function setQty(id, qty, unit) {
+  write({ action: 'setQty', id, qty, unit }, () => {
+    const it = state.items.find((i) => i.id === id);
+    if (it) Object.assign(it, { qty, unit });
   });
 }
 
@@ -194,6 +201,50 @@ function moveCategory(name, dir) {
   if (i < 0 || j < 0 || j >= cats.length) return;
   [cats[i], cats[j]] = [cats[j], cats[i]];
   write({ action: 'reorderCategories', names: cats }, () => { state.categories = cats; });
+}
+
+/* ---------- כמות ויחידה ---------- */
+const UNITS = [
+  { id: 'unit', label: 'יח׳', step: 1 },
+  { id: 'kg', label: 'ק״ג', step: 0.5 },
+  { id: 'g', label: 'גרם', step: 100 },
+  { id: 'l', label: 'ליטר', step: 0.5 },
+];
+const unitOf = (id) => UNITS.find((u) => u.id === id) || UNITS[0];
+
+/** קורא מספר מהשדה (גם עם פסיק), או null אם לא תקין */
+function parseQty(text) {
+  const n = Number(String(text).trim().replace(',', '.'));
+  return n > 0 ? Math.min(Math.round(n * 1000) / 1000, 99999) : null;
+}
+const fmtQty = (n) => String(Math.round((Number(n) || 1) * 1000) / 1000);
+const qtyLabel = (it) => `${fmtQty(it.qty || 1)} ${unitOf(it.unit).label}`;
+
+/** מחבר בורר כמות (פלוס/מינוס, שדה ויחידה) שבתוך box */
+function setupQtyPicker(box, input, select) {
+  select.replaceChildren(...UNITS.map((u) => el('option', { value: u.id, textContent: u.label })));
+  box.querySelectorAll('.step').forEach((b) => b.addEventListener('click', () => {
+    const step = unitOf(select.value).step;
+    const cur = parseQty(input.value) || 0;
+    const next = Math.round((cur + step * Number(b.dataset.step)) * 1000) / 1000;
+    input.value = fmtQty(next > 0 ? next : step);
+  }));
+  // מעבר בין גרמים לשאר היחידות: מתחילים ממספר הגיוני
+  select.addEventListener('change', () => {
+    const cur = parseQty(input.value) || 1;
+    if (select.value === 'g' && cur < 10) input.value = '100';
+    else if (select.value !== 'g' && cur >= 10) input.value = '1';
+  });
+  input.addEventListener('blur', () => { input.value = fmtQty(parseQty(input.value) || 1); });
+}
+
+let qtyEditingId = null;
+function openQtyEditor(it) {
+  qtyEditingId = it.id;
+  $('qtyTitle').textContent = `כמות: ${it.name}`;
+  $('qtyEditInput').value = fmtQty(it.qty || 1);
+  $('unitEditSelect').value = unitOf(it.unit).id;
+  $('qtyDialog').showModal();
 }
 
 /* ---------- תצוגה ---------- */
@@ -330,7 +381,10 @@ function render() {
       const sel = categorySelect(known.has(it.category) ? it.category : DEFAULT_CATEGORY, 'item-cat');
       sel.setAttribute('aria-label', `הקטגוריה של ${it.name}`);
       sel.addEventListener('change', () => changeCategory(it.id, sel.value));
-      li.append(el('div', { className: 'item-row' }, nameBtn, el('span', { className: 'item-cat-wrap' }, sel, icon('i-chevron-down'))));
+      const qtyBtn = el('button', { className: 'item-qty', type: 'button', textContent: qtyLabel(it) });
+      qtyBtn.setAttribute('aria-label', `${it.name}: ${qtyLabel(it)}, שינוי כמות`);
+      qtyBtn.addEventListener('click', () => openQtyEditor(it));
+      li.append(el('div', { className: 'item-row' }, nameBtn, qtyBtn, el('span', { className: 'item-cat-wrap' }, sel, icon('i-chevron-down'))));
       ul.append(li);
     });
     const section = el('section', { className: 'shelf' },
@@ -350,6 +404,7 @@ function render() {
     const back = itemButton(it);
     back.title = 'החזרה לרשימה';
     back.setAttribute('aria-label', `${it.name}: החזרה לרשימה`);
+    back.append(el('span', { className: 'item-qty-text', textContent: qtyLabel(it) }));
     back.addEventListener('click', () => setStatus(it.id, 'active'));
     const del = iconButton('i-trash', `מחיקת ${it.name}`, () => deleteItem(it.id), 'danger');
     return el('li', {}, back, del);
@@ -418,9 +473,20 @@ $('catSelect').addEventListener('change', (e) => { store.set(LAST_CAT_STORAGE, e
 $('addForm').addEventListener('submit', (e) => {
   e.preventDefault();
   const input = $('itemInput');
-  addItem(input.value, $('catSelect').value);
+  addItem(input.value, $('catSelect').value, parseQty($('qtyInput').value) || 1, $('unitSelect').value);
   input.value = '';
+  $('qtyInput').value = '1';
+  $('unitSelect').value = 'unit';
   input.focus();
+});
+
+setupQtyPicker($('addQty'), $('qtyInput'), $('unitSelect'));
+setupQtyPicker($('editQty'), $('qtyEditInput'), $('unitEditSelect'));
+$('qtyClose').addEventListener('click', () => $('qtyDialog').close());
+$('qtyForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (qtyEditingId) setQty(qtyEditingId, parseQty($('qtyEditInput').value) || 1, $('unitEditSelect').value);
+  $('qtyDialog').close();
 });
 
 $('listBtn').addEventListener('click', () => $('listsDialog').showModal());
