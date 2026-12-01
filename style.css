@@ -239,6 +239,43 @@ input[type="text"]:focus { border-color: var(--primary); outline: none; }
 .qty-row.big .stepper input.qty-input { width: 80px; min-height: 56px; font-size: 22px; }
 .qty-row.big .unit-select { min-height: 57px; font-size: 18px; }
 
+/* photos */
+.photo-btn {
+  position: relative; flex: none;
+  width: 48px; min-height: 48px; padding: 0;
+  display: grid; place-items: center;
+  border: 1.5px solid var(--line); border-radius: 12px;
+  background: transparent; color: var(--ink-2); overflow: hidden;
+}
+.photo-btn:active { background: color-mix(in oklab, var(--ink) 8%, transparent); }
+.photo-btn img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.photo-btn.has-photo { border-color: var(--primary); border-width: 2px; }
+.item-thumb {
+  flex: none; width: 44px; height: 44px; padding: 0; margin-inline-end: 4px;
+  display: grid; place-items: center;
+  border: 0; border-radius: 10px; overflow: hidden;
+  background: color-mix(in oklab, var(--c) var(--tint), var(--mix-base));
+  color: color-mix(in oklab, var(--c) var(--tint-ink), var(--mix-ink));
+}
+.item-thumb .ico { width: 18px; height: 18px; }
+.item-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.photo-box { display: flex; flex-direction: column; gap: 8px; padding: 8px 0 16px; border-bottom: 1px solid var(--line); }
+.item-photo {
+  display: block; width: 100%; max-height: 40dvh; object-fit: contain;
+  border-radius: 12px; background: var(--ground);
+}
+.photo-loading { margin: 0; padding: 24px; text-align: center; color: var(--ink-2); background: var(--ground); border-radius: 12px; }
+.photo-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.btn-secondary {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  flex: 1; min-height: 48px; padding: 0 16px;
+  border: 1.5px solid var(--line); border-radius: 12px;
+  background: transparent; color: var(--ink); font-weight: 500; white-space: nowrap;
+}
+.btn-secondary:active { background: color-mix(in oklab, var(--ink) 8%, transparent); }
+.btn-secondary.danger { color: var(--danger); }
+.field-label { margin: 0 0 -8px; font-size: 14px; font-weight: 600; color: var(--ink-2); }
+
 .dot {
   width: 12px; height: 12px; border-radius: 50%;
   background: var(--c); flex: none;
@@ -279,7 +316,7 @@ input[type="text"]:focus { border-color: var(--primary); outline: none; }
   min-height: var(--row); padding: 8px 16px;
   border: 0; background: transparent; text-align: start;
   font-size: 18px;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word; hyphens: none;
 }
 .item-name:active { background: color-mix(in oklab, var(--c) 8%, transparent); }
 .tick {
@@ -329,6 +366,7 @@ input[type="text"]:focus { border-color: var(--primary); outline: none; }
   border: 1px solid var(--line); border-radius: 999px;
   pointer-events: none;
 }
+.item-row:has(.item-thumb) .item-cat-wrap { max-width: 28%; }
 .item-cat-wrap .ico {
   position: absolute; inset-inline-end: 8px; top: 50%; margin-top: -7px;
   width: 14px; height: 14px; pointer-events: none;

@@ -19,6 +19,7 @@
       <symbol id="i-chevron-up" viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></symbol>
       <symbol id="i-tag" viewBox="0 0 24 24"><path d="M20.6 13.4l-7.2 7.2a1.9 1.9 0 0 1-2.7 0L3 13V3h10l7.6 7.6a1.9 1.9 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.4"/></symbol>
       <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-camera" viewBox="0 0 24 24"><path d="M3 8.5A1.5 1.5 0 0 1 4.5 7h3L9 4.5h6L16.5 7h3A1.5 1.5 0 0 1 21 8.5v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/><circle cx="12" cy="13.5" r="3.5"/></symbol>
       <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
       <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
       <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.1 2.1 0 0 0-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></symbol>
@@ -80,6 +81,10 @@
             <select id="catSelect"></select>
             <svg class="ico" aria-hidden="true"><use href="#i-chevron-down"/></svg>
           </label>
+          <button type="button" id="addPhotoBtn" class="photo-btn" aria-label="צירוף תמונה" title="צירוף תמונה">
+            <svg class="ico" aria-hidden="true"><use href="#i-camera"/></svg>
+            <img id="addPhotoPreview" alt="" hidden>
+          </button>
           <button type="submit" class="btn-primary add-btn">
             <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
             <span>הוספה</span>
@@ -133,13 +138,28 @@
     </form>
   </dialog>
 
-  <!-- שינוי כמות של פריט -->
+  <!-- פרטי פריט: כמות ותמונה -->
   <dialog id="qtyDialog" class="sheet" aria-labelledby="qtyTitle">
     <div class="sheet-head">
-      <h2 id="qtyTitle">כמות</h2>
+      <h2 id="qtyTitle">פרטי הפריט</h2>
       <button id="qtyClose" class="icon-btn" type="button" aria-label="סגירה"><svg class="ico" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
+    <div class="photo-box">
+      <img id="itemPhoto" class="item-photo" alt="" hidden>
+      <p id="itemPhotoLoading" class="photo-loading" hidden>טוען תמונה…</p>
+      <div class="photo-actions">
+        <button type="button" id="itemPhotoBtn" class="btn-secondary">
+          <svg class="ico" aria-hidden="true"><use href="#i-camera"/></svg>
+          <span id="itemPhotoBtnText">הוספת תמונה</span>
+        </button>
+        <button type="button" id="itemPhotoDel" class="btn-secondary danger" hidden>
+          <svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>
+          <span>הסרת התמונה</span>
+        </button>
+      </div>
+    </div>
     <form id="qtyForm" class="qty-form">
+      <p class="field-label">כמות</p>
       <div class="qty-row big" id="editQty">
         <div class="stepper">
           <button type="button" class="step" data-step="1" aria-label="יותר"><svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg></button>
@@ -156,6 +176,9 @@
       <button type="submit" class="btn-primary">שמירה</button>
     </form>
   </dialog>
+
+  <!-- בחירת תמונה מהטלפון (מצלמה או גלריה) -->
+  <input id="photoInput" type="file" accept="image/*" hidden>
 
   <div id="toast" role="status" hidden></div>
 

@@ -41,7 +41,7 @@ async function call(payload) {
     err.code = json.error;
     throw err;
   }
-  return json.data;
+  return payload.action === 'getImage' ? json.image : json.data;
 }
 
 async function refresh() {
@@ -75,6 +75,11 @@ function write(payload, localChange) {
 }
 
 function apply(data) {
+  // תמונה שצירפנו מהטלפון הזה כבר שמורה אצלנו — רק מעדכנים לה את הגרסה של השרת
+  data.items.forEach((it) => {
+    const c = imgCache.get(it.id);
+    if (c && it.image && c.v.startsWith('local')) c.v = it.image;
+  });
   state = data;
   if (!state.categories.includes(DEFAULT_CATEGORY)) state.categories.push(DEFAULT_CATEGORY);
   if (!state.lists) state.lists = [];
@@ -136,11 +141,13 @@ function deleteList(id) {
 }
 
 /* ---------- פעולות ---------- */
-function addItem(rawName, category, qty, unit) {
+function addItem(rawName, category, qty, unit, image) {
   const name = String(rawName).trim().replace(/\s+/g, ' ');
   if (!name) return;
   const id = newId();
   const list = currentListId();
+  const same = state.items.find((i) => i.list === list && norm(i.name) === norm(name));
+  if (image) setTimeout(() => setItemImage(same ? same.id : id, image), 0);
   write({ action: 'add', id, name, category, list, qty, unit }, () => {
     const existing = state.items.find((i) => i.list === list && norm(i.name) === norm(name));
     if (existing) Object.assign(existing, { category, qty, unit, status: 'active', updated: Date.now() });
@@ -168,6 +175,67 @@ function setQty(id, qty, unit) {
     const it = state.items.find((i) => i.id === id);
     if (it) Object.assign(it, { qty, unit });
   });
+}
+
+/* ---------- תמונות ---------- */
+const imgCache = new Map();   // id -> { v: גרסה, data: התמונה }
+const imgLoading = new Set();
+
+/** התמונה של פריט אם כבר נטענה; אחרת מתחיל לטעון ומחזיר null */
+function imageOf(it) {
+  if (!it.image) return null;
+  const c = imgCache.get(it.id);
+  if (c && c.v === it.image) return c.data || null;
+  if (!imgLoading.has(it.id)) {
+    imgLoading.add(it.id);
+    const v = it.image;
+    call({ action: 'getImage', id: it.id })
+      .then((data) => { imgCache.set(it.id, { v, data: data || '' }); render(); })
+      .catch(() => {})
+      .finally(() => imgLoading.delete(it.id));
+  }
+  return null;
+}
+
+function setItemImage(id, data) {
+  write({ action: 'setImage', id, data }, () => {
+    const it = state.items.find((i) => i.id === id);
+    if (!it) return;
+    it.image = data ? 'local' + Date.now() : '';
+    if (data) imgCache.set(id, { v: it.image, data });
+    else imgCache.delete(id);
+  });
+}
+
+/** מקטין תמונה מהטלפון כך שתיכנס לתא אחד בגיליון */
+async function compressImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => {
+      const im = new Image();
+      im.onload = () => resolve(im);
+      im.onerror = reject;
+      im.src = url;
+    });
+    const canvas = document.createElement('canvas');
+    let data = '';
+    for (const max of [720, 560, 440, 340, 260]) {
+      const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+      canvas.width = Math.round(img.naturalWidth * scale);
+      canvas.height = Math.round(img.naturalHeight * scale);
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      for (const q of [0.72, 0.55, 0.4]) {
+        data = canvas.toDataURL('image/jpeg', q);
+        if (data.length <= 48000) return data;
+      }
+    }
+    return data.length <= 48000 ? data : null;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 function deleteItem(id) {
@@ -241,10 +309,24 @@ function setupQtyPicker(box, input, select) {
 let qtyEditingId = null;
 function openQtyEditor(it) {
   qtyEditingId = it.id;
-  $('qtyTitle').textContent = `כמות: ${it.name}`;
+  $('qtyTitle').textContent = it.name;
   $('qtyEditInput').value = fmtQty(it.qty || 1);
   $('unitEditSelect').value = unitOf(it.unit).id;
+  fillPhotoBox();
   $('qtyDialog').showModal();
+}
+
+/** אזור התמונה בחלון פרטי הפריט */
+function fillPhotoBox() {
+  const it = state.items.find((i) => i.id === qtyEditingId);
+  if (!it) return;
+  const data = imageOf(it);
+  $('itemPhoto').hidden = !data;
+  if (data) $('itemPhoto').src = data;
+  const c = imgCache.get(it.id);
+  $('itemPhotoLoading').hidden = !(it.image && !(c && c.v === it.image));
+  $('itemPhotoBtnText').textContent = it.image ? 'החלפת התמונה' : 'הוספת תמונה';
+  $('itemPhotoDel').hidden = !it.image;
 }
 
 /* ---------- תצוגה ---------- */
@@ -384,7 +466,16 @@ function render() {
       const qtyBtn = el('button', { className: 'item-qty', type: 'button', textContent: qtyLabel(it) });
       qtyBtn.setAttribute('aria-label', `${it.name}: ${qtyLabel(it)}, שינוי כמות`);
       qtyBtn.addEventListener('click', () => openQtyEditor(it));
-      li.append(el('div', { className: 'item-row' }, nameBtn, qtyBtn, el('span', { className: 'item-cat-wrap' }, sel, icon('i-chevron-down'))));
+      const row = el('div', { className: 'item-row' }, nameBtn);
+      if (it.image) {
+        const data = imageOf(it);
+        const thumb = el('button', { className: 'item-thumb', type: 'button' }, data ? el('img', { src: data, alt: '' }) : icon('i-camera'));
+        thumb.setAttribute('aria-label', `התמונה של ${it.name}`);
+        thumb.addEventListener('click', () => openQtyEditor(it));
+        row.append(thumb);
+      }
+      row.append(qtyBtn, el('span', { className: 'item-cat-wrap' }, sel, icon('i-chevron-down')));
+      li.append(row);
       ul.append(li);
     });
     const section = el('section', { className: 'shelf' },
@@ -409,6 +500,8 @@ function render() {
     const del = iconButton('i-trash', `מחיקת ${it.name}`, () => deleteItem(it.id), 'danger');
     return el('li', {}, back, del);
   }));
+
+  if ($('qtyDialog').open) fillPhotoBox();
 
   // ניהול קטגוריות
   $('catsList').replaceChildren(...cats.map((c, idx) => {
@@ -473,7 +566,8 @@ $('catSelect').addEventListener('change', (e) => { store.set(LAST_CAT_STORAGE, e
 $('addForm').addEventListener('submit', (e) => {
   e.preventDefault();
   const input = $('itemInput');
-  addItem(input.value, $('catSelect').value, parseQty($('qtyInput').value) || 1, $('unitSelect').value);
+  addItem(input.value, $('catSelect').value, parseQty($('qtyInput').value) || 1, $('unitSelect').value, pendingAddImage);
+  setAddImage(null);
   input.value = '';
   $('qtyInput').value = '1';
   $('unitSelect').value = 'unit';
@@ -483,6 +577,38 @@ $('addForm').addEventListener('submit', (e) => {
 setupQtyPicker($('addQty'), $('qtyInput'), $('unitSelect'));
 setupQtyPicker($('editQty'), $('qtyEditInput'), $('unitEditSelect'));
 $('qtyClose').addEventListener('click', () => $('qtyDialog').close());
+
+// תמונות: אותו בורר קבצים משמש גם לטופס ההוספה וגם לפריט קיים
+let photoTarget = null;   // 'add' או מזהה של פריט
+let pendingAddImage = null;
+function setAddImage(data) {
+  pendingAddImage = data;
+  $('addPhotoPreview').hidden = !data;
+  if (data) $('addPhotoPreview').src = data;
+  $('addPhotoBtn').classList.toggle('has-photo', !!data);
+  $('addPhotoBtn').setAttribute('aria-label', data ? 'החלפת התמונה שצורפה' : 'צירוף תמונה');
+}
+function pickPhoto(target) {
+  photoTarget = target;
+  $('photoInput').value = '';
+  $('photoInput').click();
+}
+$('addPhotoBtn').addEventListener('click', () => pickPhoto('add'));
+$('itemPhotoBtn').addEventListener('click', () => pickPhoto(qtyEditingId));
+$('itemPhotoDel').addEventListener('click', () => {
+  if (!confirm('להסיר את התמונה?')) return;
+  setItemImage(qtyEditingId, '');
+  fillPhotoBox();
+});
+$('photoInput').addEventListener('change', async () => {
+  const file = $('photoInput').files[0];
+  if (!file) return;
+  let data = null;
+  try { data = await compressImage(file); } catch (e) {}
+  if (!data) { toast('לא הצלחנו לפתוח את התמונה'); return; }
+  if (photoTarget === 'add') setAddImage(data);
+  else if (photoTarget) { setItemImage(photoTarget, data); fillPhotoBox(); }
+});
 $('qtyForm').addEventListener('submit', (e) => {
   e.preventDefault();
   if (qtyEditingId) setQty(qtyEditingId, parseQty($('qtyEditInput').value) || 1, $('unitEditSelect').value);
