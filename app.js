@@ -11,6 +11,10 @@ const POLL_MS = 5000;
 const KEY_STORAGE = 'shopping-key';
 const LAST_CAT_STORAGE = 'shopping-last-cat';
 const LIST_STORAGE = 'shopping-list';      // הרשימה שפתוחה בטלפון הזה
+const DATA_STORAGE = 'shopping-data';      // העותק האחרון שהגיע מהשרת, כדי שהרשימה תיפתח גם בלי קליטה
+const OP_STORAGE = 'shopping-op:';         // שינויים שעוד לא הגיעו לשרת, כל אחד בנפרד
+const SAVE_TIMEOUT_MS = 30000;
+const READ_TIMEOUT_MS = 15000;
 
 const $ = (id) => document.getElementById(id);
 const norm = (s) => String(s).trim().replace(/\s+/g, ' ').toLowerCase();
@@ -20,22 +24,39 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
   del(k) { try { localStorage.removeItem(k); } catch (e) {} },
+  keys(prefix) { try { return Object.keys(localStorage).filter((k) => k.startsWith(prefix)).sort(); } catch (e) { return []; } },
 };
 
-let state = { items: [], categories: [DEFAULT_CATEGORY], memory: {}, lists: [] };
+/* מה שרואים על המסך = מה שהשרת שלח לאחרונה (base) + השינויים שעוד לא הגיעו אליו (queue).
+   שינוי נשאר בתור, גם אם סוגרים את האפליקציה, עד שהשרת מאשר אותו. */
+const EMPTY = { items: [], categories: [DEFAULT_CATEGORY], memory: {}, lists: [] };
+const parse = (text) => { try { return JSON.parse(text); } catch (e) { return null; } };
+let base = parse(store.get(DATA_STORAGE));
+let queue = store.keys(OP_STORAGE).map((k) => ({ k, payload: parse(store.get(k)) })).filter((op) => op.payload);
+let state = EMPTY;
 let key = store.get(KEY_STORAGE);
-let pendingWrites = 0;   // כמה שמירות עדיין בדרך לשרת
-let writeCounter = 0;    // עולה בכל שמירה, כדי לזהות רענון שהתיישן
-let writeChain = Promise.resolve();
+let offline = false;
+let sending = false;
+let refreshing = false;
+let epoch = 0;           // עולה בכל שמירה שהגיעה, כדי לזהות רענון שהתיישן
 
 /* ---------- תקשורת עם השרת ---------- */
 async function call(payload) {
-  const res = await fetch(API_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // בלי בקשת preflight
-    body: JSON.stringify({ key, ...payload }),
-  });
-  const json = await res.json();
+  // בקשה שנתקעה בקליטה חלשה לא תעצור את כל השאר
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), payload.action.startsWith('get') ? READ_TIMEOUT_MS : SAVE_TIMEOUT_MS);
+  let json;
+  try {
+    const res = await fetch(API_URL, {
+      signal: stop.signal,
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // בלי בקשת preflight
+      body: JSON.stringify({ key, ...payload }),
+    });
+    json = await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
   if (!json.ok) {
     const err = new Error(json.error || 'error');
     err.code = json.error;
@@ -45,55 +66,188 @@ async function call(payload) {
 }
 
 async function refresh() {
-  if (!key || pendingWrites > 0 || document.hidden) return;
-  const startedAt = writeCounter;
+  if (!key || refreshing || document.hidden) return;
+  const startedAt = epoch;
+  refreshing = true;
   try {
     const data = await call({ action: 'get' });
-    if (pendingWrites === 0 && startedAt === writeCounter) apply(data);
+    setOffline(false);
+    if (startedAt === epoch) setBase(data);
   } catch (e) {
-    handleError(e, false);
+    handleError(e);
+  } finally {
+    refreshing = false;
   }
 }
 
-/** משנה מקומית מיד, ושולח לשרת ברקע (לפי הסדר) */
-function write(payload, localChange) {
-  localChange();
+/** שולח קודם את מה שמחכה, ואם אין כזה — בודק מה חדש */
+function sync() { return queue.length ? flush() : refresh(); }
+
+let opCounter = 0;
+/** משנה מיד על המסך, שומר בטלפון, ושולח לשרת ברקע (לפי הסדר) */
+function write(payload) {
+  const op = { k: OP_STORAGE + Date.now() + '-' + String(opCounter++).padStart(6, '0'), payload: { ...payload, at: Date.now() } };
+  queue.push(op);
+  store.set(op.k, JSON.stringify(op.payload));
+  rebuild();
   render();
-  pendingWrites++;
-  writeCounter++;
-  writeChain = writeChain.then(async () => {
-    try {
-      const data = await call(payload);
-      pendingWrites--;
-      if (pendingWrites === 0) apply(data);
-    } catch (e) {
-      pendingWrites--;
-      handleError(e, true);
-      if (pendingWrites === 0) refresh();
+  flush();
+}
+
+async function flush() {
+  if (sending || !key) return;
+  sending = true;
+  try {
+    while (queue.length && key) {
+      const op = queue[0];
+      let data;
+      try {
+        data = await call(op.payload);
+      } catch (e) {
+        // השרת ענה שהוא לא מצליח: מנסים שוב, ואחרי 5 פעמים מוותרים כדי לא לתקוע את השאר
+        if (e.code && e.code !== 'unauthorized') {
+          op.tries = (op.tries || 0) + 1;
+          if (op.tries >= 5) {
+            forget(op);
+            rebuild();
+            render();
+            toast('שינוי אחד לא נשמר. בדקו את הרשימה');
+            continue;
+          }
+        }
+        handleError(e);
+        return;
+      }
+      epoch++;
+      setOffline(false);
+      forget(op);
+      settle(op.payload, data);
+      setBase(data);
     }
-  });
+  } finally {
+    sending = false;
+  }
 }
 
-function apply(data) {
-  // תמונה שצירפנו מהטלפון הזה כבר שמורה אצלנו — רק מעדכנים לה את הגרסה של השרת
-  data.items.forEach((it) => {
-    const c = imgCache.get(it.id);
-    if (c && it.image && c.v.startsWith('local')) c.v = it.image;
-  });
-  state = data;
+function forget(op) {
+  queue = queue.filter((o) => o !== op);
+  store.del(op.k);
+}
+
+/** אחרי שמירה שהצליחה: מתאים את מה שנשאר בתור למה שהשרת קבע */
+function settle(done, data) {
+  if (done.action === 'add' && !data.items.some((i) => i.id === done.id)) {
+    // הפריט כבר היה שם (נוסף מהטלפון השני), אז השינויים הבאים שייכים למזהה שלו
+    const same = data.items.find((i) => i.list === done.list && norm(i.name) === norm(done.name));
+    if (same) queue.forEach((op) => {
+      if (op.payload.id !== done.id) return;
+      op.payload.id = same.id;
+      store.set(op.k, JSON.stringify(op.payload));
+    });
+  }
+  if (done.action === 'setImage' && done.data) {
+    // התמונה כבר אצלנו, אין צורך להוריד אותה שוב
+    const it = data.items.find((i) => i.id === done.id);
+    if (it && it.image) imgCache.set(it.id, { v: it.image, data: done.data });
+  }
+}
+
+let shown = '';
+function setBase(data) {
+  if (!data.lists) data.lists = [];
+  base = data;
+  store.set(DATA_STORAGE, JSON.stringify(data));
+  rebuild();
+  // בונים את המסך מחדש רק אם משהו באמת השתנה
+  if (imgRetry || shown !== JSON.stringify(state)) { imgRetry = false; render(); }
+}
+
+function rebuild() {
+  state = JSON.parse(JSON.stringify(base || EMPTY));
   if (!state.categories.includes(DEFAULT_CATEGORY)) state.categories.push(DEFAULT_CATEGORY);
-  if (!state.lists) state.lists = [];
-  render();
+  queue.forEach((op) => applyOp(op.payload));
 }
 
-function handleError(e, wasSaving) {
+/** אותו שינוי שהשרת יעשה (act_ בקובץ Code.gs), על העותק שבטלפון */
+function applyOp(p) {
+  const it = state.items.find((i) => i.id === p.id);
+  switch (p.action) {
+    case 'add': {
+      const same = state.items.find((i) => i.list === p.list && norm(i.name) === norm(p.name));
+      const now = { category: p.category, qty: p.qty, unit: p.unit, status: 'active', updated: p.at };
+      if (same) Object.assign(same, now);
+      else state.items.push({ id: p.id, name: p.name, list: p.list, image: '', ...now });
+      state.memory[norm(p.name)] = p.category;
+      break;
+    }
+    case 'setBought':
+    case 'setActive':
+      if (it) Object.assign(it, { status: p.action === 'setBought' ? 'bought' : 'active', updated: p.at });
+      break;
+    case 'changeCategory':
+      if (it) { it.category = p.category; state.memory[norm(it.name)] = p.category; }
+      break;
+    case 'setQty':
+      if (it) Object.assign(it, { qty: p.qty, unit: p.unit });
+      break;
+    case 'setImage':
+      if (!it) break;
+      it.image = p.data ? 'local' + p.at : '';
+      if (p.data) imgCache.set(it.id, { v: it.image, data: p.data });
+      break;
+    case 'delete':
+      state.items = state.items.filter((i) => i.id !== p.id);
+      break;
+    case 'addCategory':
+      if (!state.categories.includes(p.name)) state.categories.push(p.name);
+      break;
+    case 'deleteCategory':
+      state.categories = state.categories.filter((c) => c !== p.name);
+      state.items.forEach((i) => { if (i.category === p.name) i.category = DEFAULT_CATEGORY; });
+      break;
+    case 'reorderCategories':
+      state.categories = p.names.filter((c) => state.categories.includes(c))
+        .concat(state.categories.filter((c) => !p.names.includes(c)));
+      break;
+    case 'addList':
+      if (!state.lists.some((l) => l.id === p.id)) state.lists.push({ id: p.id, name: p.name });
+      break;
+    case 'renameList':
+      state.lists.forEach((l) => { if (l.id === p.id) l.name = p.name; });
+      break;
+    case 'deleteList':
+      if (state.lists.length <= 1) break;
+      state.lists = state.lists.filter((l) => l.id !== p.id);
+      state.items = state.items.filter((i) => i.list !== p.id);
+      break;
+  }
+}
+
+function handleError(e) {
   if (e.code === 'unauthorized') {
     store.del(KEY_STORAGE);
+    store.del(DATA_STORAGE);
     key = null;
+    base = null;
     showKeyScreen('המפתח לא נכון. נסו שוב.');
     return;
   }
-  toast(wasSaving ? 'השמירה נכשלה — בדקו חיבור לאינטרנט' : 'אין חיבור לשרת');
+  setOffline(true);
+}
+
+/** שורה קבועה ושקטה במקום הודעה קופצת כל כמה שניות */
+function setOffline(value) {
+  const before = offline;
+  offline = value;
+  paintNet();
+  if (before !== value && !base) render();
+}
+function paintNet() {
+  const n = queue.length;
+  $('netNote').hidden = !offline;
+  if (!offline) return;
+  $('netNote').textContent = 'אין חיבור כרגע. ' + (n === 0 ? 'אפשר להמשיך כרגיל.'
+    : n === 1 ? 'שינוי אחד שמור בטלפון ויישלח לבד.' : `${n} שינויים שמורים בטלפון ויישלחו לבד.`);
 }
 
 /* ---------- רשימות ---------- */
@@ -118,7 +272,7 @@ function addList(rawName) {
   if (!name) return;
   const id = newId();
   store.set(LIST_STORAGE, id);
-  write({ action: 'addList', id, name }, () => { state.lists.push({ id, name }); });
+  write({ action: 'addList', id, name });
   $('listsDialog').close();
 }
 
@@ -127,17 +281,14 @@ function renameList(id) {
   if (!list) return;
   const name = (prompt('שם חדש לרשימה:', list.name) || '').trim().replace(/\s+/g, ' ');
   if (!name || name === list.name) return;
-  write({ action: 'renameList', id, name }, () => { list.name = name; });
+  write({ action: 'renameList', id, name });
 }
 
 function deleteList(id) {
   const list = state.lists.find((l) => l.id === id);
   if (!list || state.lists.length <= 1) return;
   if (!confirm(`למחוק את הרשימה "${list.name}" וכל הפריטים שבה?\nאי אפשר לבטל את זה.`)) return;
-  write({ action: 'deleteList', id }, () => {
-    state.lists = state.lists.filter((l) => l.id !== id);
-    state.items = state.items.filter((i) => i.list !== id);
-  });
+  write({ action: 'deleteList', id });
 }
 
 /* ---------- פעולות ---------- */
@@ -147,39 +298,25 @@ function addItem(rawName, category, qty, unit, image) {
   const id = newId();
   const list = currentListId();
   const same = state.items.find((i) => i.list === list && norm(i.name) === norm(name));
-  if (image) setTimeout(() => setItemImage(same ? same.id : id, image), 0);
-  write({ action: 'add', id, name, category, list, qty, unit }, () => {
-    const existing = state.items.find((i) => i.list === list && norm(i.name) === norm(name));
-    if (existing) Object.assign(existing, { category, qty, unit, status: 'active', updated: Date.now() });
-    else state.items.push({ id, name, category, qty, unit, status: 'active', updated: Date.now(), list });
-    state.memory[norm(name)] = category;
-  });
+  if (same && same.status !== 'bought' && qty === 1 && unit === 'unit') {
+    // כבר ברשימה, ולא נבחרה כמות: לא מאפסים את הכמות שכבר נקבעה
+    ({ qty, unit } = { qty: same.qty || 1, unit: same.unit || 'unit' });
+    toast(`${same.name}: כבר ברשימה`);
+  }
+  write({ action: 'add', id, name, category, list, qty, unit });
+  if (image) setItemImage(same ? same.id : id, image);
 }
 
-function setStatus(id, status) {
-  write({ action: status === 'bought' ? 'setBought' : 'setActive', id }, () => {
-    const it = state.items.find((i) => i.id === id);
-    if (it) Object.assign(it, { status, updated: Date.now() });
-  });
-}
+function setStatus(id, status) { write({ action: status === 'bought' ? 'setBought' : 'setActive', id }); }
 
-function changeCategory(id, category) {
-  write({ action: 'changeCategory', id, category }, () => {
-    const it = state.items.find((i) => i.id === id);
-    if (it) { it.category = category; state.memory[norm(it.name)] = category; }
-  });
-}
+function changeCategory(id, category) { write({ action: 'changeCategory', id, category }); }
 
-function setQty(id, qty, unit) {
-  write({ action: 'setQty', id, qty, unit }, () => {
-    const it = state.items.find((i) => i.id === id);
-    if (it) Object.assign(it, { qty, unit });
-  });
-}
+function setQty(id, qty, unit) { write({ action: 'setQty', id, qty, unit }); }
 
 /* ---------- תמונות ---------- */
 const imgCache = new Map();   // id -> { v: גרסה, data: התמונה }
 const imgLoading = new Set();
+let imgRetry = false;         // תמונה שלא נטענה, לנסות שוב כשיש חיבור
 
 /** התמונה של פריט אם כבר נטענה; אחרת מתחיל לטעון ומחזיר null */
 function imageOf(it) {
@@ -191,20 +328,14 @@ function imageOf(it) {
     const v = it.image;
     call({ action: 'getImage', id: it.id })
       .then((data) => { imgCache.set(it.id, { v, data: data || '' }); render(); })
-      .catch(() => {})
+      .catch(() => { imgRetry = true; })
       .finally(() => imgLoading.delete(it.id));
   }
   return null;
 }
 
 function setItemImage(id, data) {
-  write({ action: 'setImage', id, data }, () => {
-    const it = state.items.find((i) => i.id === id);
-    if (!it) return;
-    it.image = data ? 'local' + Date.now() : '';
-    if (data) imgCache.set(id, { v: it.image, data });
-    else imgCache.delete(id);
-  });
+  write({ action: 'setImage', id, data });
 }
 
 /** מקטין תמונה מהטלפון כך שתיכנס לתא אחד בגיליון */
@@ -239,26 +370,19 @@ async function compressImage(file) {
 }
 
 function deleteItem(id) {
-  write({ action: 'delete', id }, () => {
-    state.items = state.items.filter((i) => i.id !== id);
-  });
+  write({ action: 'delete', id });
 }
 
 function addCategory(rawName) {
   const name = String(rawName).trim().replace(/\s+/g, ' ');
   if (!name || state.categories.includes(name)) return;
-  write({ action: 'addCategory', name }, () => {
-    state.categories.push(name);
-  });
+  write({ action: 'addCategory', name });
 }
 
 function deleteCategory(name) {
   if (name === DEFAULT_CATEGORY) return;
   if (!confirm(`למחוק את הקטגוריה "${name}"?\nפריטים שבה יעברו ל"${DEFAULT_CATEGORY}".`)) return;
-  write({ action: 'deleteCategory', name }, () => {
-    state.categories = state.categories.filter((c) => c !== name);
-    state.items.forEach((i) => { if (i.category === name) i.category = DEFAULT_CATEGORY; });
-  });
+  write({ action: 'deleteCategory', name });
 }
 
 /** מזיז קטגוריה מקום אחד למעלה (-1) או למטה (+1) */
@@ -268,7 +392,7 @@ function moveCategory(name, dir) {
   const j = i + dir;
   if (i < 0 || j < 0 || j >= cats.length) return;
   [cats[i], cats[j]] = [cats[j], cats[i]];
-  write({ action: 'reorderCategories', names: cats }, () => { state.categories = cats; });
+  write({ action: 'reorderCategories', names: cats });
 }
 
 /* ---------- כמות ויחידה ---------- */
@@ -400,7 +524,20 @@ function itemButton(it) {
     el('span', { className: 'item-text', textContent: it.name }));
 }
 
+const ticking = new Set();    // פריטים שסומנו עכשיו והשורה שלהם עוד מחליקה החוצה
+let choosingSince = 0;        // מתי נפתח בורר קטגוריה בתוך הרשימה
+let renderLater = 0;
+
 function render() {
+  // לא בונים מחדש באמצע החלקה, או כשבורר קטגוריה פתוח (זה היה סוגר אותו)
+  const choosing = Date.now() - choosingSince < 15000;
+  if (ticking.size || choosing) {
+    clearTimeout(renderLater);
+    if (!ticking.size) renderLater = setTimeout(render, 1000);
+    return;
+  }
+  shown = JSON.stringify(state);
+  paintNet();
   const cats = orderedCategories();
   const listId = currentListId();
   // (אם השרת עוד לא מכיר רשימות — מציגים הכול, כמו פעם)
@@ -428,17 +565,21 @@ function render() {
 
   // תפריט הקטגוריות בטופס ההוספה (שומר את הבחירה הנוכחית)
   const catSelect = $('catSelect');
-  const current = catSelect.value || store.get(LAST_CAT_STORAGE) || DEFAULT_CATEGORY;
-  catSelect.replaceChildren(...cats.map((c) => el('option', { value: c, textContent: c })));
-  catSelect.value = cats.includes(current) ? current : DEFAULT_CATEGORY;
-  paintCatPick();
+  if ([...catSelect.options].map((o) => o.value).join('\n') !== cats.join('\n')) {
+    const current = (catChosen || $('itemInput').value) ? catSelect.value : usualCategory();
+    catSelect.replaceChildren(...cats.map((c) => el('option', { value: c, textContent: c })));
+    catSelect.value = cats.includes(current) ? current : DEFAULT_CATEGORY;
+    paintCatPick();
+  }
 
   // הרשימה: מדף לכל קטגוריה
   const active = inList.filter((i) => i.status !== 'bought');
   const list = $('list');
   list.replaceChildren();
   $('tapHint').hidden = active.length === 0;
-  if (active.length === 0) {
+  if (!base && !active.length) {
+    list.append(el('p', { className: 'empty' }, offline ? 'הרשימה תופיע כשיהיה חיבור.' : 'טוענים את הרשימה…'));
+  } else if (active.length === 0) {
     list.append(el('p', { className: 'empty' },
       el('strong', { textContent: 'הרשימה ריקה' }),
       'מה צריך? הקלידו למעלה ולחצו "הוספה".'));
@@ -455,14 +596,18 @@ function render() {
       const nameBtn = itemButton(it);
       nameBtn.addEventListener('click', () => {
         if (li.classList.contains('ticked')) return;
-        // מסמנים במקום, ורק אז השורה מחליקה החוצה
+        // נשמר מיד; על המסך מסמנים במקום, ורק אז השורה מחליקה החוצה
         li.classList.add('ticked');
+        ticking.add(it.id);
+        setStatus(it.id, 'bought');
         setTimeout(() => li.classList.add('leaving'), 380);
-        setTimeout(() => setStatus(it.id, 'bought'), 700);
+        setTimeout(() => { ticking.delete(it.id); render(); }, 700);
       });
       const sel = categorySelect(known.has(it.category) ? it.category : DEFAULT_CATEGORY, 'item-cat');
       sel.setAttribute('aria-label', `הקטגוריה של ${it.name}`);
-      sel.addEventListener('change', () => changeCategory(it.id, sel.value));
+      sel.addEventListener('pointerdown', () => { choosingSince = Date.now(); });
+      sel.addEventListener('blur', () => { choosingSince = 0; });
+      sel.addEventListener('change', () => { choosingSince = 0; changeCategory(it.id, sel.value); });
       const qtyBtn = el('button', { className: 'item-qty', type: 'button', textContent: qtyLabel(it) });
       qtyBtn.setAttribute('aria-label', `${it.name}: ${qtyLabel(it)}, שינוי כמות`);
       qtyBtn.addEventListener('click', () => openQtyEditor(it));
@@ -542,8 +687,9 @@ function showKeyScreen(error) {
 function showMain() {
   $('keyScreen').hidden = true;
   $('mainScreen').hidden = false;
+  rebuild();
   render();
-  refresh();
+  sync();
 }
 
 /* ---------- אירועים ---------- */
@@ -555,19 +701,28 @@ $('keyForm').addEventListener('submit', (e) => {
   showMain();
 });
 
-// זיכרון קטגוריה: בזמן ההקלדה, אם הפריט כבר הופיע בעבר — הקטגוריה שלו נבחרת לבד
+// זיכרון קטגוריה: בזמן ההקלדה, אם הפריט כבר הופיע בעבר — הקטגוריה שלו נבחרת לבד.
+// לפריט חדש חוזרים לקטגוריה הרגילה, כדי שלא יקבל את זו של הפריט הקודם.
+let catChosen = false;    // נבחרה ביד עבור הפריט שמקלידים עכשיו
+const usualCategory = () => {
+  const last = store.get(LAST_CAT_STORAGE);
+  return state.categories.includes(last) ? last : DEFAULT_CATEGORY;
+};
 $('itemInput').addEventListener('input', (e) => {
+  if (catChosen) return;
   const remembered = state.memory[norm(e.target.value)];
-  if (remembered && state.categories.includes(remembered)) { $('catSelect').value = remembered; paintCatPick(); }
+  $('catSelect').value = state.categories.includes(remembered) ? remembered : usualCategory();
+  paintCatPick();
 });
 
-$('catSelect').addEventListener('change', (e) => { store.set(LAST_CAT_STORAGE, e.target.value); paintCatPick(); });
+$('catSelect').addEventListener('change', (e) => { catChosen = true; store.set(LAST_CAT_STORAGE, e.target.value); paintCatPick(); });
 
 $('addForm').addEventListener('submit', (e) => {
   e.preventDefault();
   const input = $('itemInput');
   addItem(input.value, $('catSelect').value, parseQty($('qtyInput').value) || 1, $('unitSelect').value, pendingAddImage);
   setAddImage(null);
+  catChosen = false;
   input.value = '';
   $('qtyInput').value = '1';
   $('unitSelect').value = 'unit';
@@ -631,8 +786,14 @@ $('catAddForm').addEventListener('submit', (e) => {
   $('catInput').value = '';
 });
 
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
-setInterval(refresh, POLL_MS);
+// נגיעה מחוץ לחלון סוגרת אותו, כמו ה-✕
+document.querySelectorAll('dialog').forEach((d) => d.addEventListener('click', (e) => {
+  if (e.target === d && e.clientY < d.getBoundingClientRect().top) d.close();
+}));
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
+window.addEventListener('online', sync);
+setInterval(sync, POLL_MS);
 
 /* ---------- הפעלה ---------- */
 (function start() {
