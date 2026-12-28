@@ -13,7 +13,10 @@ const LAST_CAT_STORAGE = 'shopping-last-cat';
 const LIST_STORAGE = 'shopping-list';      // הרשימה שפתוחה בטלפון הזה
 const DATA_STORAGE = 'shopping-data';      // העותק האחרון שהגיע מהשרת, כדי שהרשימה תיפתח גם בלי קליטה
 const OP_STORAGE = 'shopping-op:';         // שינויים שעוד לא הגיעו לשרת, כל אחד בנפרד
-const SAVE_TIMEOUT_MS = 30000;
+const SAVE_TIMEOUT_MS = 15000;
+const BATCH_TIMEOUT_MS = 30000;
+const BATCH_SIZE = 20;                     // כמה שינויים שולחים יחד
+const SLOW_MS = 4000;                      // שינוי שמחכה יותר מזה: אומרים על המסך, וממשיכים לקבל עדכונים בלי לחכות לו
 const READ_TIMEOUT_MS = 15000;
 
 const $ = (id) => document.getElementById(id);
@@ -32,19 +35,20 @@ const store = {
 const EMPTY = { items: [], categories: [DEFAULT_CATEGORY], memory: {}, lists: [] };
 const parse = (text) => { try { return JSON.parse(text); } catch (e) { return null; } };
 let base = parse(store.get(DATA_STORAGE));
-let queue = store.keys(OP_STORAGE).map((k) => ({ k, payload: parse(store.get(k)) })).filter((op) => op.payload);
+let queue = store.keys(OP_STORAGE).map((k) => ({ k, payload: parse(store.get(k)), saved: true })).filter((op) => op.payload);
 let state = EMPTY;
 let key = store.get(KEY_STORAGE);
 let offline = false;
-let sending = false;
-let refreshing = false;
+let sending = null;      // השליחה שבדרך עכשיו: { stop, since }
+let refreshing = null;   // הבדיקה שבדרך עכשיו, אותו דבר
+let lastRead = 0;        // מתי הגיע עדכון בפעם האחרונה
 let epoch = 0;           // עולה בכל שמירה שהגיעה, כדי לזהות רענון שהתיישן
 
 /* ---------- תקשורת עם השרת ---------- */
-async function call(payload) {
+async function call(payload, stop = new AbortController()) {
   // בקשה שנתקעה בקליטה חלשה לא תעצור את כל השאר
-  const stop = new AbortController();
-  const timer = setTimeout(() => stop.abort(), payload.action.startsWith('get') ? READ_TIMEOUT_MS : SAVE_TIMEOUT_MS);
+  const timer = setTimeout(() => stop.abort(), payload.action.startsWith('get') ? READ_TIMEOUT_MS
+    : payload.action === 'batch' ? BATCH_TIMEOUT_MS : SAVE_TIMEOUT_MS);
   let json;
   try {
     const res = await fetch(API_URL, {
@@ -62,71 +66,132 @@ async function call(payload) {
     err.code = json.error;
     throw err;
   }
-  return payload.action === 'getImage' ? json.image : json.data;
+  return payload.action === 'getImage' ? json.image : json;
 }
 
 async function refresh() {
   if (!key || refreshing || document.hidden) return;
+  const me = refreshing = { stop: new AbortController(), since: Date.now() };
   const startedAt = epoch;
-  refreshing = true;
   try {
-    const data = await call({ action: 'get' });
+    const { data } = await call({ action: 'get' }, me.stop);
+    lastRead = Date.now();
     setOffline(false);
     if (startedAt === epoch) setBase(data);
   } catch (e) {
-    handleError(e);
+    if (refreshing === me) handleError(e);
   } finally {
-    refreshing = false;
+    if (refreshing === me) refreshing = null;
   }
 }
 
-/** שולח קודם את מה שמחכה, ואם אין כזה — בודק מה חדש */
-function sync() { return queue.length ? flush() : refresh(); }
+/** האם יש שינוי שמחכה כבר זמן מה? */
+const waiting = () => queue.length > 0 && Date.now() - queue[0].payload.at > SLOW_MS;
+
+/** שולח את מה שמחכה ובודק מה חדש. שליחה שנתקעה לא עוצרת את קבלת העדכונים. */
+function sync() {
+  if (queue.length) flush();
+  if (!queue.length || waiting()) refresh();
+  paintNet();
+}
+
+/** האפליקציה חזרה למסך או שהקליטה חזרה: בקשה שנשארה תקועה מקודם מוחלפת מיד בחדשה */
+function wake() {
+  if (document.hidden) return;
+  const old = Date.now() - SLOW_MS;
+  if (sending && sending.since < old) { sending.stop.abort(); sending = null; }
+  if (refreshing && refreshing.since < old) { refreshing.stop.abort(); refreshing = null; }
+  sync();
+}
+
+/** זמן השינוי האחרון של הפריט כפי שהגיע מהשרת (0 = השרת עוד לא מכיר אותו) */
+const seenOf = (id) => ((base && base.items.find((i) => i.id === id)) || {}).updated || 0;
+
+/** מוסיף לשינוי מזהה משלו, ולמחיקה או "נקנה" גם מה ראינו: כך השרת לא יעלים פריט שהשתנה בינתיים */
+function stamp(payload) {
+  if (!payload.op) payload.op = newId();
+  if (payload.seen === undefined && (payload.action === 'delete' || payload.action === 'setBought')) payload.seen = seenOf(payload.id);
+  return payload;
+}
+
+function keep(op) {
+  store.set(op.k, JSON.stringify(op.payload));
+  op.saved = store.get(op.k) !== null;
+}
 
 let opCounter = 0;
 /** משנה מיד על המסך, שומר בטלפון, ושולח לשרת ברקע (לפי הסדר) */
 function write(payload) {
-  const op = { k: OP_STORAGE + Date.now() + '-' + String(opCounter++).padStart(6, '0'), payload: { ...payload, at: Date.now() } };
+  const op = { k: OP_STORAGE + Date.now() + '-' + String(opCounter++).padStart(6, '0'), payload: stamp({ ...payload, at: Date.now() }) };
   queue.push(op);
-  store.set(op.k, JSON.stringify(op.payload));
+  keep(op);
   rebuild();
   render();
   flush();
+  setTimeout(paintNet, SLOW_MS + 100);
 }
 
 async function flush() {
   if (sending || !key) return;
-  sending = true;
+  const me = sending = { stop: null, since: 0 };
   try {
-    while (queue.length && key) {
-      const op = queue[0];
-      let data;
+    while (queue.length && key && sending === me) {
+      // מה שחלון אחר של האפליקציה כבר שלח, לא שולחים שוב
+      const left = queue.filter((op) => !op.saved || store.get(op.k) !== null);
+      if (left.length !== queue.length) {
+        queue = left;
+        rebuild();
+        render();
+        refresh();
+        continue;
+      }
+      const together = !!base && base.api >= 2;   // שרת ישן מקבל שינוי אחד בכל פעם
+      const ops = queue.slice(0, together ? BATCH_SIZE : 1);
+      me.stop = new AbortController();
+      me.since = Date.now();
+      let json;
       try {
-        data = await call(op.payload);
+        json = await call(together ? { action: 'batch', ops: ops.map((op) => op.payload) } : ops[0].payload, me.stop);
       } catch (e) {
-        // השרת ענה שהוא לא מצליח: מנסים שוב, ואחרי 5 פעמים מוותרים כדי לא לתקוע את השאר
-        if (e.code && e.code !== 'unauthorized') {
-          op.tries = (op.tries || 0) + 1;
-          if (op.tries >= 5) {
-            forget(op);
-            rebuild();
-            render();
-            toast('שינוי אחד לא נשמר. בדקו את הרשימה');
-            continue;
-          }
-        }
-        handleError(e);
+        if (sending !== me) return;               // הוחלפה בשליחה חדשה
+        if (!together && e.code && e.code !== 'unauthorized' && failed(ops[0])) continue;
+        // אם עדכונים מגיעים, יש חיבור, ורק השליחה מתעכבת
+        if (e.code === 'unauthorized' || Date.now() - lastRead > 2 * POLL_MS) handleError(e);
         return;
       }
+      if (sending !== me) return;
       epoch++;
       setOffline(false);
-      forget(op);
-      settle(op.payload, data);
-      setBase(data);
+      if (together && !json.results) {            // השרת הוחזר לגרסה ישנה: לא בוצע כלום, שולחים אחד-אחד
+        base.api = 1;
+        continue;
+      }
+      const results = json.results || [];
+      let retry = false;
+      ops.forEach((op, i) => {
+        const result = results[i] || {};
+        if (result.error) { if (!failed(op)) retry = true; return; }
+        forget(op);
+        settle(op.payload, result, json.data);
+      });
+      setBase(json.data);
+      if (retry) return;                          // מנסים שוב בבדיקה הבאה
     }
   } finally {
-    sending = false;
+    if (sending === me) sending = null;
+    paintNet();
   }
+}
+
+/** השרת ענה שהוא לא מצליח: מנסים שוב, ואחרי 5 פעמים מוותרים כדי לא לתקוע את השאר */
+function failed(op) {
+  op.tries = (op.tries || 0) + 1;
+  if (op.tries < 5) return false;
+  forget(op);
+  rebuild();
+  render();
+  toast('שינוי אחד לא נשמר. בדקו את הרשימה');
+  return true;
 }
 
 function forget(op) {
@@ -135,14 +200,21 @@ function forget(op) {
 }
 
 /** אחרי שמירה שהצליחה: מתאים את מה שנשאר בתור למה שהשרת קבע */
-function settle(done, data) {
-  if (done.action === 'add' && !data.items.some((i) => i.id === done.id)) {
-    // הפריט כבר היה שם (נוסף מהטלפון השני), אז השינויים הבאים שייכים למזהה שלו
-    const same = data.items.find((i) => i.list === done.list && norm(i.name) === norm(done.name));
-    if (same) queue.forEach((op) => {
-      if (op.payload.id !== done.id) return;
-      op.payload.id = same.id;
-      store.set(op.k, JSON.stringify(op.payload));
+function settle(done, result, data) {
+  if (result.skipped) {
+    const it = data.items.find((i) => i.id === done.id);
+    if (it && it.status !== 'bought') toast(`${it.name}: נוסף שוב בינתיים, ונשאר ברשימה`);
+    return;
+  }
+  if (done.action === 'add' || done.action === 'setBought' || done.action === 'setActive') {
+    // אם הפריט כבר היה שם (נוסף מהטלפון השני), השינויים הבאים שייכים למזהה שלו
+    const it = data.items.find((i) => i.id === (result.id || done.id))
+      || (done.action === 'add' && data.items.find((i) => i.list === done.list && norm(i.name) === norm(done.name)));
+    if (it) queue.forEach((op) => {
+      if (op.payload.id !== done.id && op.payload.id !== it.id) return;
+      op.payload.id = it.id;
+      if (op.payload.seen !== undefined) op.payload.seen = Math.max(op.payload.seen, result.v || (result.id ? 0 : it.updated));
+      keep(op);
     });
   }
   if (done.action === 'setImage' && done.data) {
@@ -165,16 +237,20 @@ function setBase(data) {
 function rebuild() {
   state = JSON.parse(JSON.stringify(base || EMPTY));
   if (!state.categories.includes(DEFAULT_CATEGORY)) state.categories.push(DEFAULT_CATEGORY);
-  queue.forEach((op) => applyOp(op.payload));
+  const mine = new Set();   // פריטים שיש להם שינוי קודם בתור הזה
+  queue.forEach((op) => applyOp(op.payload, mine));
 }
 
 /** אותו שינוי שהשרת יעשה (act_ בקובץ Code.gs), על העותק שבטלפון */
-function applyOp(p) {
+function applyOp(p, mine) {
   const it = state.items.find((i) => i.id === p.id);
+  // הפריט השתנה בטלפון השני אחרי שלחצו כאן: השרת לא יבצע, אז גם לא מסתירים אותו
+  if (it && p.seen !== undefined && !mine.has(p.id) && it.updated !== p.seen) return;
   switch (p.action) {
     case 'add': {
       const same = state.items.find((i) => i.list === p.list && norm(i.name) === norm(p.name));
       const now = { category: p.category, qty: p.qty, unit: p.unit, status: 'active', updated: p.at };
+      mine.add(same ? same.id : p.id);
       if (same) Object.assign(same, now);
       else state.items.push({ id: p.id, name: p.name, list: p.list, image: '', ...now });
       state.memory[norm(p.name)] = p.category;
@@ -182,6 +258,7 @@ function applyOp(p) {
     }
     case 'setBought':
     case 'setActive':
+      mine.add(p.id);
       if (it) Object.assign(it, { status: p.action === 'setBought' ? 'bought' : 'active', updated: p.at });
       break;
     case 'changeCategory':
@@ -244,10 +321,12 @@ function setOffline(value) {
 }
 function paintNet() {
   const n = queue.length;
-  $('netNote').hidden = !offline;
-  if (!offline) return;
-  $('netNote').textContent = 'אין חיבור כרגע. ' + (n === 0 ? 'אפשר להמשיך כרגיל.'
-    : n === 1 ? 'שינוי אחד שמור בטלפון ויישלח לבד.' : `${n} שינויים שמורים בטלפון ויישלחו לבד.`);
+  const slow = waiting();
+  const text = offline ? 'אין חיבור כרגע. ' + (n === 0 ? 'אפשר להמשיך כרגיל.'
+    : n === 1 ? 'שינוי אחד שמור בטלפון ויישלח לבד.' : `${n} שינויים שמורים בטלפון ויישלחו לבד.`)
+    : n === 1 ? 'שינוי אחד מחכה לשליחה.' : `${n} שינויים מחכים לשליחה.`;
+  $('netNote').hidden = !offline && !slow;
+  if ((offline || slow) && $('netNote').textContent !== text) $('netNote').textContent = text;
 }
 
 /* ---------- רשימות ---------- */
@@ -791,8 +870,8 @@ document.querySelectorAll('dialog').forEach((d) => d.addEventListener('click', (
   if (e.target === d && e.clientY < d.getBoundingClientRect().top) d.close();
 }));
 
-document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
-window.addEventListener('online', sync);
+document.addEventListener('visibilitychange', wake);
+window.addEventListener('online', wake);
 setInterval(sync, POLL_MS);
 
 /* ---------- הפעלה ---------- */
@@ -808,6 +887,7 @@ setInterval(sync, POLL_MS);
     showKeyScreen('עדיין לא הוגדרה כתובת השרת בקובץ app.js');
     return;
   }
+  queue.forEach((op) => { stamp(op.payload); keep(op); });   // שינויים שנשארו מהגרסה הקודמת
   if (key) showMain(); else showKeyScreen();
 
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

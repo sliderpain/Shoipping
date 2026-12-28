@@ -1,6 +1,6 @@
 // שומר עותק של קבצי האפליקציה כדי שתיפתח גם בלי קליטה.
 // תמיד מנסה קודם את הגרסה העדכנית מהרשת, כך שעדכונים מגיעים לבד.
-const CACHE = 'shopping-v5';
+const CACHE = 'shopping-v6';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.json', 'icon-192.png', 'icon-512.png', 'fonts/rubik-hebrew.woff2', 'fonts/rubik-latin.woff2'];
 const PATIENCE = 3000;  // בקליטה חלשה לא מחכים יותר מזה לפני שפותחים את העותק השמור
 let weakUntil = 0;      // אחרי המתנה אחת כזאת, שאר הקבצים לא מחכים שוב
